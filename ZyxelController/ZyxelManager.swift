@@ -1,6 +1,7 @@
 import Foundation
 import Combine
 import CommonCrypto
+import Security
 
 struct SignalStatus: Codable {
     var Antenna_Status: String?
@@ -46,6 +47,17 @@ struct DalStatusResponse: Codable {
     let content: String?
     let iv: String?
     let Object: [SignalStatus]?
+}
+
+struct RSAKeyResponse: Codable {
+    let RSAPublickKey: String?
+    let RSAPublicKey: String?
+}
+
+struct EncryptedLoginPayload: Codable {
+    let content: String
+    let key: String
+    let iv: String
 }
 
 struct LoginRequest: Codable {
@@ -108,7 +120,52 @@ class ZyxelManager: ObservableObject {
         return "http://\(cleaned)"
     }
     
-    // MARK: - AES-CBC Helper (Fallback for encrypted firmware variants)
+    // MARK: - Hybrid RSA + AES-256-CBC Encryption for Zyxel Login
+    private func stripASN1SubjectPublicKeyInfoHeader(_ spkiData: Data) -> Data {
+        // Standard 2048-bit RSA SPKI DER header is 24 bytes starting with 0x30 0x82
+        let bytes = [UInt8](spkiData)
+        guard bytes.count > 24, bytes[0] == 0x30, bytes[1] == 0x82 else { return spkiData }
+        if let bitStringIdx = bytes.firstIndex(of: 0x03), bitStringIdx + 4 < bytes.count {
+            if bytes[bitStringIdx + 1] == 0x82 && bytes[bitStringIdx + 4] == 0x00 {
+                return Data(bytes[(bitStringIdx + 5)...])
+            } else if bytes[bitStringIdx + 1] == 0x81 && bytes[bitStringIdx + 3] == 0x00 {
+                return Data(bytes[(bitStringIdx + 4)...])
+            }
+        }
+        return spkiData
+    }
+    
+    private func encryptRSA(data: Data, pemPublicKey: String) -> Data? {
+        let cleanBase64 = pemPublicKey
+            .replacingOccurrences(of: "-----BEGIN PUBLIC KEY-----", with: "")
+            .replacingOccurrences(of: "-----END PUBLIC KEY-----", with: "")
+            .replacingOccurrences(of: "-----BEGIN RSA PUBLIC KEY-----", with: "")
+            .replacingOccurrences(of: "-----END RSA PUBLIC KEY-----", with: "")
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+            .replacingOccurrences(of: " ", with: "")
+        
+        guard let derData = Data(base64Encoded: cleanBase64) else { return nil }
+        let pkcs1Data = stripASN1SubjectPublicKeyInfoHeader(derData)
+        
+        let attributes: [String: Any] = [
+            kSecAttrKeyType as String: kSecAttrKeyTypeRSA,
+            kSecAttrKeyClass as String: kSecAttrKeyClassPublic,
+            kSecAttrKeySizeInBits as String: 2048
+        ]
+        
+        var error: Unmanaged<CFError>?
+        guard let secKey = SecKeyCreateWithData(pkcs1Data as CFData, attributes as CFDictionary, &error) ??
+                           SecKeyCreateWithData(derData as CFData, attributes as CFDictionary, &error) else {
+            return nil
+        }
+        
+        guard let cipherData = SecKeyCreateEncryptedData(secKey, .rsaEncryptionPKCS1, data as CFData, &error) else {
+            return nil
+        }
+        return cipherData as Data
+    }
+    
     private func decryptAES(base64Content: String, base64Key: String, base64IV: String) -> String? {
         guard let data = Data(base64Encoded: base64Content),
               let keyData = Data(base64Encoded: base64Key),
@@ -181,6 +238,16 @@ class ZyxelManager: ObservableObject {
         ]
     }
     
+    private func fetchRSAPublicKey() async -> String? {
+        guard let url = URL(string: "\(baseURL)/getRSAPublickKey") else { return nil }
+        guard let (data, response) = try? await session.data(from: url),
+              let httpResp = response as? HTTPURLResponse, httpResp.statusCode == 200,
+              let keyObj = try? JSONDecoder().decode(RSAKeyResponse.self, from: data) else {
+            return nil
+        }
+        return keyObj.RSAPublickKey ?? keyObj.RSAPublicKey
+    }
+    
     // MARK: - Authentication
     func login() async {
         guard !password.isEmpty else {
@@ -204,31 +271,73 @@ class ZyxelManager: ObservableObject {
         }
         
         let encodedPassword = Data(password.utf8).base64EncodedString()
-        let payload = LoginRequest(
+        let rawLoginPayload = LoginRequest(
             Input_Account: username.trimmingCharacters(in: .whitespaces),
             Input_Passwd: encodedPassword,
             currLang: "en",
             RememberPassword: 1
         )
         
+        guard let rawLoginData = try? JSONEncoder().encode(rawLoginPayload),
+              let rawLoginString = String(data: rawLoginData, encoding: .utf8) else {
+            isLoading = false
+            return
+        }
+        
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try? JSONEncoder().encode(payload)
+        
+        // Fetch RSA Public Key and encrypt login payload using Hybrid AES-256-CBC + RSA
+        if let rsaPem = await fetchRSAPublicKey() {
+            var randomKeyBytes = [UInt8](repeating: 0, count: 32) // AES-256
+            _ = SecRandomCopyBytes(kSecRandomDefault, 32, &randomKeyBytes)
+            let sessionAesKeyBase64 = Data(randomKeyBytes).base64EncodedString()
+            
+            if let aesEncrypted = encryptAES(jsonString: rawLoginString, base64Key: sessionAesKeyBase64),
+               let contentB64 = aesEncrypted["content"],
+               let ivB64 = aesEncrypted["iv"],
+               let keyUtf8Data = sessionAesKeyBase64.data(using: .utf8),
+               let rsaEncryptedKey = encryptRSA(data: keyUtf8Data, pemPublicKey: rsaPem) {
+                
+                self.aesKey = sessionAesKeyBase64
+                let encPayload = EncryptedLoginPayload(
+                    content: contentB64,
+                    key: rsaEncryptedKey.base64EncodedString(),
+                    iv: ivB64
+                )
+                request.httpBody = try? JSONEncoder().encode(encPayload)
+            } else {
+                request.httpBody = rawLoginData
+            }
+        } else {
+            request.httpBody = rawLoginData
+        }
         
         do {
             let (data, response) = try await session.data(for: request)
-            guard let httpResp = response as? HTTPURLResponse, httpResp.statusCode == 200 else {
+            guard let httpResp = response as? HTTPURLResponse else {
                 isLoading = false
                 isSuccessAlert = false
-                statusMessage = "فشل الاتصال بالراوتر! تأكد من اتصالك بشبكة الواي فاي."
+                statusMessage = "تعذر الاتصال بالراوتر"
                 return
             }
             
-            if let loginRes = try? JSONDecoder().decode(LoginResponse.self, from: data) {
+            // Parse response (handle both plain JSON and AES-encrypted JSON)
+            var finalData = data
+            if let wrapper = try? JSONDecoder().decode(DalStatusResponse.self, from: data),
+               let c = wrapper.content, let i = wrapper.iv, !self.aesKey.isEmpty,
+               let decStr = decryptAES(base64Content: c, base64Key: self.aesKey, base64IV: i),
+               let decData = decStr.data(using: .utf8) {
+                finalData = decData
+            }
+            
+            if let loginRes = try? JSONDecoder().decode(LoginResponse.self, from: finalData) {
                 if loginRes.result == "ZCFG_SUCCESS" {
                     self.sessionKey = loginRes.sessionkey ?? ""
-                    self.aesKey = loginRes.AesKey ?? ""
+                    if let serverAes = loginRes.AesKey, !serverAes.isEmpty {
+                        self.aesKey = serverAes
+                    }
                     if self.sessionKey.isEmpty {
                         await fetchSessionKeyFallback()
                     }
@@ -238,10 +347,16 @@ class ZyxelManager: ObservableObject {
                     self.isSuccessAlert = true
                     self.statusMessage = ""
                     startMonitoring()
+                } else if loginRes.result == "Decrypt Fail" {
+                    isSuccessAlert = false
+                    statusMessage = "فشل فك تشفير الدخول (Decrypt Fail)"
                 } else {
                     isSuccessAlert = false
                     statusMessage = "اسم المستخدم أو كلمة المرور غير صحيحة"
                 }
+            } else if httpResp.statusCode != 200 {
+                isSuccessAlert = false
+                statusMessage = "فشل تسجيل الدخول (رمز \(httpResp.statusCode))! تأكد من كلمة المرور."
             } else {
                 isSuccessAlert = false
                 statusMessage = "استجابة غير متوقعة من الراوتر"
@@ -256,27 +371,43 @@ class ZyxelManager: ObservableObject {
     
     private func fetchSessionKeyFallback() async {
         guard let url = URL(string: "\(baseURL)/cgi-bin/DAL?oid=session_key") else { return }
-        if let (data, _) = try? await session.data(from: url),
-           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let obj = (json["Object"] as? [[String: Any]])?.first,
-           let key = (obj["sessionkey"] as? String) ?? (obj["zySessionKey"] as? String) {
-            self.sessionKey = key
+        if let (data, _) = try? await session.data(from: url) {
+            var targetData = data
+            if let wrapper = try? JSONDecoder().decode(DalStatusResponse.self, from: data),
+               let c = wrapper.content, let i = wrapper.iv, !aesKey.isEmpty,
+               let decStr = decryptAES(base64Content: c, base64Key: aesKey, base64IV: i),
+               let decData = decStr.data(using: .utf8) {
+                targetData = decData
+            }
+            if let json = try? JSONSerialization.jsonObject(with: targetData) as? [String: Any],
+               let obj = (json["Object"] as? [[String: Any]])?.first,
+               let key = (obj["sessionkey"] as? String) ?? (obj["zySessionKey"] as? String) {
+                self.sessionKey = key
+            }
         }
     }
     
     private func fetchCurrentBands() async {
         guard let url = URL(string: "\(baseURL)/cgi-bin/DAL?oid=cellwan_band") else { return }
-        if let (data, _) = try? await session.data(from: url),
-           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let obj = (json["Object"] as? [[String: Any]])?.first {
-            if let prefBands = obj["INTF_Preferred_Bands"] as? String, !prefBands.isEmpty {
-                let list = prefBands.components(separatedBy: ",").map { $0.trimmingCharacters(in: .whitespaces) }
-                if list.count < 18 {
-                    self.selectedBands = Set(list)
-                }
+        if let (data, _) = try? await session.data(from: url) {
+            var targetData = data
+            if let wrapper = try? JSONDecoder().decode(DalStatusResponse.self, from: data),
+               let c = wrapper.content, let i = wrapper.iv, !aesKey.isEmpty,
+               let decStr = decryptAES(base64Content: c, base64Key: aesKey, base64IV: i),
+               let decData = decStr.data(using: .utf8) {
+                targetData = decData
             }
-            if let prefTech = obj["INTF_Preferred_Access_Technology"] as? String, !prefTech.isEmpty {
-                self.selectedMode = prefTech
+            if let json = try? JSONSerialization.jsonObject(with: targetData) as? [String: Any],
+               let obj = (json["Object"] as? [[String: Any]])?.first {
+                if let prefBands = obj["INTF_Preferred_Bands"] as? String, !prefBands.isEmpty {
+                    let list = prefBands.components(separatedBy: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+                    if list.count < 18 {
+                        self.selectedBands = Set(list)
+                    }
+                }
+                if let prefTech = obj["INTF_Preferred_Access_Technology"] as? String, !prefTech.isEmpty {
+                    self.selectedMode = prefTech
+                }
             }
         }
     }
@@ -362,7 +493,14 @@ class ZyxelManager: ObservableObject {
         do {
             let (data, response) = try await session.data(for: request)
             if let httpResp = response as? HTTPURLResponse, httpResp.statusCode == 200 {
-                if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                var targetData = data
+                if let wrapper = try? JSONDecoder().decode(DalStatusResponse.self, from: data),
+                   let c = wrapper.content, let i = wrapper.iv, !aesKey.isEmpty,
+                   let decStr = decryptAES(base64Content: c, base64Key: aesKey, base64IV: i),
+                   let decData = decStr.data(using: .utf8) {
+                    targetData = decData
+                }
+                if let json = try? JSONSerialization.jsonObject(with: targetData) as? [String: Any],
                    let res = json["result"] as? String {
                     if res == "ZCFG_SUCCESS" {
                         isSuccessAlert = true
